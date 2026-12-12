@@ -1,0 +1,179 @@
+#Terraform -- import Project
+
+#creating the resources by hand--- 
+
+export SUFFIX=$RANDOM          # bucket names must be globally unique
+export AWS_REGION=ap-south-1
+echo $SUFFIX                   # note this down
+
+
+aws s3api create-bucket --bucket shopco-assets-$SUFFIX \
+  --create-bucket-configuration LocationConstraint=$AWS_REGION   #creates first s3 bucket
+aws s3api create-bucket --bucket shopco-logs-$SUFFIX \
+  --create-bucket-configuration LocationConstraint=$AWS_REGION   #creates Second s3 bucket
+
+VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
+  --query 'Vpcs[0].VpcId' --output text)  
+  
+SG_ID=$(aws ec2 create-security-group --group-name shopco-web-sg \
+  --description "ShopCo web SG" --vpc-id $VPC_ID --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id $SG_ID \
+  --protocol tcp --port 80 --cidr 0.0.0.0/0                      #Create inbound rule for SG
+
+
+
+Transforming created resorces to be tracked by terraform we uses terraform import command, for this we need to first write the terraform configuration of untracked files by reverse engineerng and then apply the command.
+
+
+Phase 1 of — terraform import 
+
+mkdir shopco-tf && cd shopco-tf 
+
+providers.tf 
+
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
+  }
+}
+
+provider "aws" {
+  region = "ap-south-1"
+}
+
+
+variables.tf 
+
+variable "suffix" { type = string }
+variable "vpc_id" { type = string }
+
+
+terraform.tfvars (put in your own values) 
+
+suffix = "12345"
+vpc_id = "vpc-0abc123"
+
+
+main.tf: write code that matches what already exists in AWS. 
+
+resource "aws_s3_bucket" "assets" {
+  bucket = "shopco-assets-${var.suffix}"
+}
+
+resource "aws_s3_bucket" "logs" {
+  bucket = "shopco-logs-${var.suffix}"
+}
+
+resource "aws_security_group" "web" {
+  name        = "shopco-web-sg"
+  description = "ShopCo web SG"   # must match exactly, or Terraform will replace the SG
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {                          # AWS adds this rule by default, so declare it
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+Now import each resource. The syntax is terraform import <address in code> <real ID in AWS> 
+
+terraform import aws_s3_bucket.assets shopco-assets-$SUFFIX
+terraform import aws_s3_bucket.logs   shopco-logs-$SUFFIX
+terraform import aws_security_group.web $SG_ID
+
+terraform state list
+terraform plan        # expect: No changes
+
+
+✅ What you learned: Import writes a real resource into the state file. It does not write the .tf code for you, so if your code doesn't match AWS, the plan will show the difference. Edit the code until the plan says No changes. 
+
+
+
+Phase 2 — terraform state mv 
+
+The team now wants two changes:
+Rename assets to static_assets, because the name is clearer.
+Move the security group into a reusable module.
+Make the code changes.
+In main.tf, rename the bucket:
+resource "aws_s3_bucket" "static_assets" {
+  bucket = "shopco-assets-${var.suffix}"
+}
+
+Delete the aws_security_group "web" block from main.tf and create the module:
+modules/web_sg/main.tf
+variable "vpc_id" { type = string }
+
+resource "aws_security_group" "this" {
+  name        = "shopco-web-sg"
+  description = "ShopCo web SG"
+  vpc_id      = var.vpc_id
+
+  ingress {
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+
+
+
+Then call the module from the root main.tf: 
+
+module "web_sg" {
+  source = "./modules/web_sg"
+  vpc_id = var.vpc_id
+}
+
+See the danger first. Run: 
+
+terraform init      # needed because a module was added
+terraform plan
+
+
+The plan says 2 to add, 2 to destroy. Terraform treats the new names as new resources. In production, this would delete your live bucket and firewall. 
+
+Fix it by telling Terraform the resources were moved: 
+
+terraform state pull > backup.tfstate     # always back up before editing state
+
+terraform state mv aws_s3_bucket.assets aws_s3_bucket.static_assets
+terraform state mv aws_security_group.web module.web_sg.aws_security_group.this
+
+terraform state list
+terraform plan        # expect: No changes
+
+✅ What you learned: state mv changes only the address in the state file. Nothing in AWS is touched. Use it when you rename a resource, move one into or out of a module 
+
+Phase 3 — terraform state rm 
+
+The security team will now manage the logs bucket in their own Terraform repo. It must keep existing in AWS, but your code should stop managing it. 
+
+See the danger first. Delete the aws_s3_bucket "logs" block from main.tf, then run: 
+
+terraform plan
+
+The plan says 1 to destroy. If you only remove the code, Terraform deletes the real bucket.
+Fix it by removing the bucket from state instead:
+terraform state rm aws_s3_bucket.logs
+terraform plan                          # expect: No changes
+aws s3 ls | grep shopco-logs            # the bucket still exists ✅
+
